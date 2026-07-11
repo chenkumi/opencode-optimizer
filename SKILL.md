@@ -13,7 +13,7 @@ On every run, scan only **the current project's visible files and project OpenCo
 
 1. **Actual MCP loading check** — Use `opencode mcp list` to check MCP servers that are actually loaded / disabled / connected / in error for the current project.
 2. **Relevance scoring and masking suggestions** — Grade CLI-visible MCPs and project-visible skills from A to D, then suggest project config `enabled: false` masks for this project.
-3. **Low-risk path permission suggestions** — Add common low-risk temporary paths, such as `/tmp/`, to `permission.external_directory`.
+3. **Low-risk path permission suggestions** — Add common low-risk temporary paths, such as `/tmp/*`, to `permission.external_directory`.
 4. **Provider / model optimization** — Suggest disabling unnecessary providers and setting appropriate models.
 5. **Feature toggle suggestions** — Suggest enabling or disabling formatter / LSP / snapshot and related features based on project type.
 6. **Resource usage optimization** — Suggest `watcher.ignore` entries for large directories and compaction settings.
@@ -310,7 +310,9 @@ Use the following scoring rules for MCPs and skills:
 | `.env` is not denied under `read` | Confirm default protection is effective. | No impact. |
 | `external_directory` is set to `"*": "allow"` | Suggest narrowing to concrete paths. | No impact. |
 | `edit` is currently `"allow"` | Keep it. Do not suggest changing it. | Keeps flow smooth. |
-| `bash: "ask"` but low-risk daily commands are not allowed | Suggest allowing `pwd`, `ls *`, `rg *`, `grep *`, `find *`, `git status`, `git diff *`, `git log *`, `npm test`, `npm run lint`, `pnpm test`, `pnpm lint`, `python -m pytest *`. Suggest `cat *` only if `.env*` read deny is active. | Reduces unnecessary prompts. |
+| `bash: "ask"` but low-risk daily commands are not allowed | Suggest allowing `pwd`, `ls *`, `rg *`, `grep *`, `find *`, `git status *`, `git diff *`, `git log *`, `npm test *`, `npm run lint *`, `pnpm test *`, `pnpm lint *`, `python -m pytest *`. Suggest `cat *` only if `.env*` read deny is active. | Reduces unnecessary prompts. |
+
+> **Command chaining safety**: opencode's V1 shell tool uses tree-sitter to parse commands and splits on `&&`, `||`, `|`, `;`, `&`. Each sub-command is evaluated independently. So `git diff & rm -rf /` would match `git diff *` for the first part, but `rm -rf /` triggers its own permission check. The V2 bash tool (not yet active) lacks this parsing — `git diff *` would match the entire raw string including chained commands. Always recommend the current V1 behavior; if V2 is enabled later, add explicit `rm *`/`rm -rf *` deny rules.
 
 #### f. Agent Settings Audit
 
@@ -474,17 +476,52 @@ Do not automatically run these commands in this skill:
 - CLI results may increase or decrease confidence, but must not replace project config / structure / manifest evidence.
 - If CLI state conflicts with config inference, mark it as “needs confirmation” instead of generating high-risk patches.
 
+## Permission Pattern Syntax
+
+opencode uses a custom wildcard matcher, not standard glob. Understand these rules before suggesting `external_directory` paths:
+
+| Rule | Detail |
+|------|--------|
+| `*` matches any characters (including `/`) | `*` is converted to `.*`, so `/tmp/*` matches `/tmp/a`, `/tmp/a/b`, etc. |
+| `?` matches a single character (including `/`) | `?` is converted to `.`. |
+| `**` has no special meaning | `**` is just `*` twice (`.*.*`), identical to `*`. Do not use `**` — it misleads users into thinking opencode supports recursive glob. |
+| Trailing slash is literal | `/tmp/` becomes regex `^/tmp/$` and matches only the string `"/tmp/"`, not its contents. Always use `/tmp/*` to match files under a directory. |
+| `~` is expanded | `~/` is replaced with the user's home directory via `os.homedir()`. |
+| `{env:VAR}` is NOT expanded | `{env:VAR}` interpolation is supported in MCP `headers` and `command` values, but NOT in permission patterns. |
+| Last match wins | Rules are evaluated with `Array.findLast()` — the **last** matching rule wins. Always put broad rules (`*`) first and specific paths last. |
+
+### Correct vs Wrong Examples
+
+```jsonc
+// Wrong: `**` suggests glob semantics opencode doesn't have
+// Wrong: `/tmp/` does NOT match files inside /tmp/
+"external_directory": {
+  "/tmp/**": "allow",   // misleading — works but suggests wrong semantics
+  "~/secrets/*": "deny",
+  "*": "allow"          // WINS for both paths because it's last
+}
+
+// Correct: use `*` not `**`, put broad rule first, specific last
+"external_directory": {
+  "*": "ask",
+  "/tmp/*": "allow",
+  "/private/tmp/*": "allow",
+  "/var/tmp/*": "allow",
+  "~/.opencode/*": "allow"
+}
+```
+
 ## Low-Risk Path Guidelines
 
 The following paths may be suggested as low-risk `permission.external_directory` allows. Only output them when project context and evidence support the suggestion; do not add all of them unconditionally.
 
 | Path | Reason | Risk |
 |------|--------|------|
-| `/tmp/**` | General temporary directory with no persistent project data | Very low |
-| `/private/tmp/**` | macOS temporary path | Very low |
-| `/var/tmp/**` | Persistent temporary directory | Low |
+| `/tmp/*` | General temporary directory with no persistent project data | Very low |
+| `/private/tmp/*` | macOS temporary path | Very low |
+| `/var/tmp/*` | Persistent temporary directory | Low |
 | `/dev/null` | Output sink | None |
-| `**/.opencode/**` | Avoid treating project-root `.opencode` as external when launching from a monorepo subdirectory | Low |
+| `*/.opencode/*` | Avoid treating project-root `.opencode` as external when launching from a monorepo subdirectory | Low |
 
 Avoid suggesting `"*": "allow"` unless the user explicitly asks for maximum flow and accepts the risk.
 
